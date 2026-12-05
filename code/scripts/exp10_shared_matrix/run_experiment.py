@@ -51,6 +51,12 @@ def tasks(protocol):
     variants = protocol['variants']
     if sorted(variants) != ['individual', 'shared_only', 'switch']:
         raise ValueError('protocol must include individual, shared_only and switch exactly once')
+    adversary = protocol['training'].get('subject_adversary', {})
+    lambdas, ramp = adversary.get('grl_lambda', []), adversary.get('ramp_epochs', 0)
+    if (not isinstance(lambdas, list) or len(lambdas) != len(set(lambdas))
+            or any(type(l) not in (int, float) or not math.isfinite(l) or l < 0 for l in lambdas)
+            or type(ramp) is not int or ramp < 0):
+        raise ValueError('subject_adversary needs unique finite grl_lambda >= 0 and integer ramp_epochs >= 0')
     result = {}
     for k, test in enumerate(folds):
         val = folds[(k + 1) % len(folds)]
@@ -60,11 +66,22 @@ def tasks(protocol):
                 ps = probabilities if variant == 'switch' else [int(variant == 'individual')]
                 for p in ps:
                     label = f'switch_p{str(p).replace(".", "p")}' if variant == 'switch' else variant
-                    name = f'{label}_f{k}_s{seed}'
-                    result[name] = dict(variant=variant, p_personal=p, fold=k, seed=seed,
-                                        train_subjects=train, val_subjects=sorted(val),
-                                        test_subjects=sorted(test))
+                    for grl in lambdas or [None]:
+                        suffix = f'grl{str(grl).replace(".", "p")}_' if grl is not None else ''
+                        name = f'{label}_{suffix}f{k}_s{seed}'
+                        spec = dict(variant=variant, p_personal=p, fold=k, seed=seed,
+                                    train_subjects=train, val_subjects=sorted(val),
+                                    test_subjects=sorted(test))
+                        if grl is not None:
+                            spec.update(grl_lambda=grl, grl_ramp_epochs=ramp)
+                        result[name] = spec
     return result
+
+
+def grl_strength(spec, epoch):
+    """GRL weight for an epoch: constant, or linearly ramped from zero over ramp_epochs."""
+    ramp = spec['grl_ramp_epochs']
+    return spec['grl_lambda'] * min(1.0, (epoch + 1) / ramp) if ramp else spec['grl_lambda']
 
 
 def split_rows(frame, spec, validation_sound):
@@ -223,11 +240,12 @@ def hyperparameters(protocol, spec, canon, settings, device):
 
 def train_task(name, spec, protocol, canon, out, device, settings):
     import torch
+    import torch.nn.functional as F
     from torch.utils.data import DataLoader
     from lisa.data.datasets import DoubleDataset
     from lisa.training.criteria import CLIPLoss
     from lisa.utils.determinism import fix_seed
-    from scripts.exp10_shared_matrix.model import build_model
+    from scripts.exp10_shared_matrix.model import SubjectAdversary, build_model
 
     run = Path(out) / 'runs' / name
     identity = source_identity(canon)
@@ -265,9 +283,18 @@ def train_task(name, spec, protocol, canon, out, device, settings):
         fix_seed(spec['seed'], hyper['torch_deterministic'])
         model = build_model(hyper, spec, device=device)
         criterion = CLIPLoss(hyper['clip_temperature']).to(device)
+        adversary, slot_class = None, None
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        if 'grl_lambda' in spec:
+            slots = len(model.spatial_module.subject_layer.A)
+            adversary = SubjectAdversary(model.spatial_module.subject_layer.A.shape[1],
+                                         len(spec['train_subjects'])).to(device)
+            slot_class = torch.full((slots,), -1, dtype=torch.long, device=device)
+            slot_class[[s - 1 for s in spec['train_subjects']]] = torch.arange(len(spec['train_subjects']),
+                                                                                device=device)
+            trainable += list(adversary.parameters())
         optimizer = torch.optim.AdamW([
-            {'params': [p for p in model.parameters() if p.requires_grad],
-             'lr': hyper['lr_fe'], 'weight_decay': hyper['weight_decay']},
+            {'params': trainable, 'lr': hyper['lr_fe'], 'weight_decay': hyper['weight_decay']},
             {'params': criterion.parameters(), 'lr': hyper['clip_temperature_lr'], 'weight_decay': 0},
         ])
         loader = DataLoader(dataset, batch_size=settings['batch_size'], shuffle=True, drop_last=True,
@@ -286,14 +313,22 @@ def train_task(name, spec, protocol, canon, out, device, settings):
             criterion.train()
             layer = model.spatial_module.subject_layer
             layer.route_counts.zero_()
-            total_loss, seen, skipped = 0.0, 0, 0
+            strength = grl_strength(spec, epoch) if adversary is not None else 0.0
+            total_loss, seen, skipped, adv_loss_sum, adv_correct = 0.0, 0, 0, 0.0, 0
             for step, (meg, subject, audio, wav_index, _) in enumerate(loader):
                 if wav_index.unique().numel() < 2:
                     skipped += 1
                     continue
                 optimizer.zero_grad(set_to_none=True)
-                _, prediction = model((meg.to(device), subject.to(device)))
+                z, prediction = model((meg.to(device), subject.to(device)))
                 _, loss = criterion(prediction, audio.to(device).permute(0, 2, 1), wav_index.to(device))
+                if adversary is not None:
+                    targets = slot_class[subject.to(device)]
+                    logits = adversary(z, strength)
+                    adv_loss = F.cross_entropy(logits, targets)
+                    loss = loss + adv_loss
+                    adv_loss_sum += float(adv_loss.detach()) * len(meg)
+                    adv_correct += int((logits.argmax(1) == targets).sum())
                 if not torch.isfinite(loss):
                     raise FloatingPointError(f'{name}: nonfinite loss at epoch {epoch}')
                 loss.backward()
@@ -312,12 +347,17 @@ def train_task(name, spec, protocol, canon, out, device, settings):
                 raise FloatingPointError('nonfinite validation score')
             improved = score > best
             counts = layer.route_counts.cpu().tolist()
-            history.append(dict(epoch=epoch, train_loss=total_loss / seen, val_top10=score[0],
-                                val_top1=score[1], personal_examples=counts[0], shared_examples=counts[1],
-                                skipped_batches=skipped))
+            entry = dict(epoch=epoch, train_loss=total_loss / seen, val_top10=score[0],
+                         val_top1=score[1], personal_examples=counts[0], shared_examples=counts[1],
+                         skipped_batches=skipped)
+            if adversary is not None:
+                entry.update(grl_strength=strength, adv_loss=adv_loss_sum / seen, adv_acc=adv_correct / seen)
+            history.append(entry)
             pd.DataFrame(history).to_csv(run / 'metrics.csv', index=False)
             print(f'{name} epoch={epoch} loss={total_loss / seen:.5f} '
-                  f'val Top-10={score[0]:.4f} Top-1={score[1]:.4f} routes={counts}', flush=True)
+                  f'val Top-10={score[0]:.4f} Top-1={score[1]:.4f} routes={counts}'
+                  + (f' grl={strength:g} adv_loss={adv_loss_sum / seen:.4f} adv_acc={adv_correct / seen:.3f}'
+                     if adversary is not None else ''), flush=True)
             if improved:
                 best, stale = score, 0
                 temporary = run / 'best.tmp.pt'

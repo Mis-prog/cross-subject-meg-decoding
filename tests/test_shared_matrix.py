@@ -290,3 +290,164 @@ def test_synthetic_server_pipeline(tmp_path, protocol):
     changed = subprocess.run([sys.executable, str(runner), 'train', *common, '--nepoch', '2',
                               '--task', 'switch_p0p9_f0_s42'], capture_output=True, text=True, timeout=30)
     assert changed.returncode != 0 and 'provenance/settings changed' in changed.stderr
+
+
+def test_gradient_reversal_flips_encoder_gradient_only():
+    from scripts.exp10_shared_matrix.model import SubjectAdversary
+
+    torch.manual_seed(0)
+    head = SubjectAdversary(3, 4)
+    z = torch.randn(5, 3, 7)
+    targets = torch.tensor([0, 1, 2, 3, 0])
+    grads, weight_grads = {}, {}
+    for strength in (0.0, 0.5, 1.0):
+        head.zero_grad()
+        source = z.clone().requires_grad_()
+        logits = head(source, strength)
+        assert logits.shape == (5, 4)
+        torch.nn.functional.cross_entropy(logits, targets).backward()
+        grads[strength], weight_grads[strength] = source.grad.clone(), head.linear.weight.grad.clone()
+    assert torch.count_nonzero(grads[0.0]) == 0
+    torch.testing.assert_close(grads[1.0], 2 * grads[0.5])
+    # Same classifier without the reversal: the encoder gradient is minus strength times it.
+    plain_source = z.clone().requires_grad_()
+    stats = torch.cat((plain_source.mean(-1), plain_source.std(-1, unbiased=False)), dim=1)
+    plain = torch.autograd.grad(torch.nn.functional.cross_entropy(head.linear(stats), targets),
+                                plain_source)[0]
+    assert torch.count_nonzero(plain) > 0
+    torch.testing.assert_close(grads[0.5], -0.5 * plain)
+    torch.testing.assert_close(grads[1.0], -plain)
+    torch.testing.assert_close(weight_grads[0.0], weight_grads[0.5])
+    torch.testing.assert_close(weight_grads[0.5], weight_grads[1.0])
+
+
+def test_subject_adversary_tasks_and_validation(protocol):
+    plain = exp10.tasks(protocol)
+    assert not any('grl' in name for name in plain)
+    assert all('grl_lambda' not in spec for spec in plain.values())
+    protocol['training']['subject_adversary'] = dict(grl_lambda=[0, 0.1], ramp_epochs=2)
+    adversarial = exp10.tasks(protocol)
+    # Configured lambdas replace the plain tasks: grl0 is the matched control.
+    expected = {f'{n.rsplit("_f", 1)[0]}_grl{tag}_f{n.rsplit("_f", 1)[1]}'
+                for n in plain for tag in ('0', '0p1')}
+    assert set(adversarial) == expected and not set(adversarial) & set(plain)
+    spec = adversarial['shared_only_grl0p1_f0_s42']
+    assert spec['grl_lambda'] == 0.1 and spec['grl_ramp_epochs'] == 2 and spec['p_personal'] == 0
+    assert spec['train_subjects'] == plain['shared_only_f0_s42']['train_subjects']
+    assert exp10.grl_strength(dict(grl_lambda=0.6, grl_ramp_epochs=3), 0) == pytest.approx(0.2)
+    assert exp10.grl_strength(dict(grl_lambda=0.6, grl_ramp_epochs=3), 2) == pytest.approx(0.6)
+    assert exp10.grl_strength(dict(grl_lambda=0.6, grl_ramp_epochs=3), 7) == pytest.approx(0.6)
+    assert exp10.grl_strength(dict(grl_lambda=0.6, grl_ramp_epochs=0), 0) == pytest.approx(0.6)
+    for bad in [dict(grl_lambda=-1), dict(grl_lambda=float('nan')), dict(grl_lambda=[0.1, 0.1]),
+                dict(grl_lambda=[True]), dict(grl_lambda=0.1), dict(grl_lambda=[0.1], ramp_epochs=-1),
+                dict(grl_lambda=[0.1], ramp_epochs=1.5)]:
+        protocol['training']['subject_adversary'] = bad
+        with pytest.raises(ValueError, match='subject_adversary'):
+            exp10.tasks(protocol)
+
+
+@pytest.mark.skipif(not (ROOT / 'code/LISA/data/preprocessed/coords').exists(), reason='LISA assets missing')
+def test_synthetic_training_with_subject_adversary(tmp_path, protocol):
+    from test_full_lisa_smoke import make_canon
+    from scripts.exp10_shared_matrix.model import build_model
+
+    canon, out = tmp_path / 'canon', tmp_path / 'out'
+    make_canon(canon)
+    protocol['data'].update(subjects=[1, 2, 3, 4], validation_candidates=12, test_candidates=12)
+    protocol['split']['folds'] = [[2], [3], [1, 4]]
+    protocol['training'].update(nepoch=2, batch_size=8, eval_batch_size=8, workers=0,
+                                subject_adversary=dict(grl_lambda=[0.5], ramp_epochs=2))
+    protocol['training']['lisa_args'] += ['--n-channels-attention', '8', '--n-spatial-harmonics', '2',
+                                         '--n-channels-unmix', '4', '--n-channels-block', '4',
+                                         '--n-temporal-module-blocks', '1']
+    torch.set_num_threads(1)
+    spec = exp10.tasks(protocol)['shared_only_grl0p5_f0_s42']
+    exp10.train_task('shared_only_grl0p5_f0_s42', spec, protocol, canon, out, 'cpu',
+                     dict(nepoch=2, batch_size=8, eval_batch_size=8, workers=0))
+    run = out / 'runs/shared_only_grl0p5_f0_s42'
+    metrics = pd.read_csv(run / 'metrics.csv')
+    assert metrics.grl_strength.tolist() == pytest.approx([0.25, 0.5])
+    assert metrics.adv_loss.notna().all() and metrics.adv_acc.between(0, 1).all()
+    checkpoint = torch.load(run / 'best.pt', weights_only=False)
+    assert 'spatial_module.subject_layer.A' in checkpoint['model_state_dict']
+    assert not any(key.startswith('linear') for key in checkpoint['model_state_dict'])
+    model = build_model(exp10.read_json(run / 'config.json'), spec, run / 'best.pt').eval()
+    assert not any('SubjectAdversary' in type(m).__name__ for m in model.modules())
+    exp10.evaluate_task('shared_only_grl0p5_f0_s42', spec, protocol, canon, out, 'cpu', 8)
+    assert (out / 'eval/shared_only_grl0p5_f0_s42/subjects.csv').exists()
+
+
+EXP14 = ROOT / 'experiments/exp14_subject_adversary'
+
+
+def test_exp14_protocol_tasks_follow_exp13_folds():
+    protocol = exp10.read_json(EXP14 / 'protocol.json')
+    reference = exp10.read_json(ROOT / 'experiments/exp13_shared_only/protocol.json')
+    assert protocol['split'] == reference['split'] and protocol['seeds'] == reference['seeds']
+    assert {k: v for k, v in protocol['data'].items() if k != 'preprocessing'} == \
+        {k: v for k, v in reference['data'].items() if k != 'preprocessing'}
+    all_tasks = exp10.tasks(protocol)
+    assert set(protocol['requested_variants']) == {'individual', 'shared_only'}
+    # The protocol must still declare all three variants; only the requested ones are run.
+    assert {n for n, s in all_tasks.items() if s['fold'] == 0} == {
+        f'{v}_grl{l}_f0_s42' for v in ['individual', 'shared_only', 'switch_p0p9'] for l in ['0', '0p1']}
+    for name, spec in all_tasks.items():
+        base = name.split('_grl')[0]
+        assert spec['variant'] == ('switch' if base.startswith('switch') else base)
+        assert spec['p_personal'] == {'individual': 1, 'shared_only': 0, 'switch_p0p9': 0.9}[base]
+        assert spec['grl_lambda'] == (0.1 if name.split('_grl')[1].startswith('0p1') else 0)
+        assert spec['grl_ramp_epochs'] == 2
+    assert {s['fold'] for s in all_tasks.values()} == set(range(6))
+
+
+def test_exp14_paired_comparison_on_known_deltas(tmp_path):
+    protocol = exp10.read_json(EXP14 / 'protocol.json')
+    specs = exp10.tasks(protocol)
+    rng, base = np.random.default_rng(0), {}
+    roots = {'exp14': tmp_path / 'exp14', 'exp12': tmp_path / 'exp12', 'exp13': tmp_path / 'exp13'}
+    # The individual conditions lack fold 2: their comparisons must report fold 0 only.
+    layout = {'exp14': [('individual_grl0', [0]), ('individual_grl0p1', [0]), ('shared_only_grl0', [0, 2]),
+                        ('shared_only_grl0p1', [0, 2])],
+              'exp12': [('individual', [0, 1, 2])], 'exp13': [('shared_only', [0, 1, 2])]}
+
+    def value(series, condition, key):
+        shift = {'exp12:individual': -0.5, 'exp13:shared_only': 0.25}.get(f'{series}:{condition}')
+        column = int(condition.startswith('shared_only'))
+        result = base.setdefault(key, rng.uniform(0.2, 0.5, 2))[column]
+        if condition.endswith('_grl0p1'):
+            result += {0: 2.0, 1: -1.0}[column] / 100
+        return result + (shift or 0) / 100
+
+    reference_specs = exp10.tasks(exp10.read_json(ROOT / 'experiments/exp13_shared_only/protocol.json'))
+    for name, entries in layout.items():
+        for condition, folds in entries:
+            for fold in folds:
+                task = f'{condition}_f{fold}_s42'
+                pool = specs if name == 'exp14' else reference_specs
+                target = roots[name] / 'eval' / task
+                target.mkdir(parents=True)
+                rows = [dict(subject_id=s, top1=v / 5, top10=v, mean_rank=50, windows=1005)
+                        for s in sorted(pool[task]['test_subjects']) for v in [value(name, condition, (s, fold))]]
+                pd.DataFrame(rows).to_csv(target / 'subjects.csv', index=False)
+                exp10.write_json(target / 'done.json', dict(task=specs.get(task, {}), checkpoint_sha256='x'))
+    script = EXP14 / 'scripts/paired_comparison.py'
+    result = subprocess.run([sys.executable, str(script), '--protocol', str(EXP14 / 'protocol.json'),
+                             '--out', str(roots['exp14']), '--reference', f"exp12={roots['exp12']}",
+                             '--reference', f"exp13={roots['exp13']}", '--results', str(tmp_path / 'results')],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    text = (tmp_path / 'results/paired_comparisons.md').read_text().splitlines()[2:]
+    got = {cells[0]: cells for cells in ([c.strip() for c in line.strip('|').split('|')] for line in text)}
+    assert {cells[0]: cells[1] for cells in got.values()} == {
+        'individual_grl0p1 - individual_grl0': 'primary', 'shared_only_grl0p1 - shared_only_grl0': 'secondary',
+        'individual_grl0 - exp12:individual': 'reference', 'shared_only_grl0 - exp13:shared_only': 'reference'}
+    expected = {'individual_grl0p1 - individual_grl0': (2.0, [0]), 'shared_only_grl0p1 - shared_only_grl0': (-1.0, [0, 2]),
+                'individual_grl0 - exp12:individual': (0.5, [0]), 'shared_only_grl0 - exp13:shared_only': (-0.25, [0, 2])}
+    for name, (delta, folds) in expected.items():
+        cells = got[name]
+        assert float(cells[4]) == pytest.approx(delta, abs=0.011)  # mean_delta_pp, printed with two decimals
+        condition = name.split(' - ')[0].split(':')[-1]
+        subjects = sum(len(specs[f'{condition}_f{f}_s42']['test_subjects']) for f in folds)
+        assert int(cells[2]) == subjects and int(cells[7]) == (subjects if delta > 0 else 0)
+        assert cells[3] == repr(folds)
+    assert (tmp_path / 'results/paired_top10_per_subject.md').exists()

@@ -8,6 +8,36 @@ from torch import nn
 from .subject_layer import SharedSubjectLayer
 
 
+class GradientReversal(torch.autograd.Function):
+    """Identity forward; the backward gradient is multiplied by -strength."""
+
+    @staticmethod
+    def forward(ctx, x, strength):
+        ctx.strength = strength
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return -ctx.strength * grad, None
+
+
+class SubjectAdversary(nn.Module):
+    """Guess the training subject from per-channel time statistics of Z1.
+
+    Training only, never checkpointed. The classifier itself learns normally;
+    the flipped gradient reaching the encoder pushes Z1 statistics towards
+    subject-invariance. z: (B, U, T) -> logits: (B, n_subjects).
+    """
+
+    def __init__(self, n_channels, n_subjects):
+        super().__init__()
+        self.linear = nn.Linear(2 * n_channels, n_subjects)
+
+    def forward(self, z, strength):
+        stats = torch.cat((z.mean(dim=-1), z.std(dim=-1, unbiased=False)), dim=1)  # (B, 2U)
+        return self.linear(GradientReversal.apply(stats, strength))
+
+
 def build_model(hyper, spec, checkpoint=None, device='cpu'):
     from lisa.model import nn_modules
     from lisa.model.load_model import load_from_config

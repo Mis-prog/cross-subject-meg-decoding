@@ -1,0 +1,79 @@
+{
+  "name": "exp14_subject_adversary_v1",
+  "fixed_on": "2026-11-27",
+  "upstream_commit": "ff9412e193a3877d07a27b644eb8a2575d357a32",
+  "reference_experiments": ["exp12_paired_shared_matrix", "exp13_shared_only"],
+  "requested_variants": ["individual", "shared_only"],
+  "data": {
+    "preprocessing": "same prepared MEG-MASC archive as the exp12 and exp13 runs",
+    "subjects": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+    "validation_sound": [3, 4],
+    "validation_candidates": 108,
+    "test_candidates": 1005,
+    "scaling": "authors' per-recording scaling uses unlabeled data from the target recording"
+  },
+  "split": {
+    "folds": [
+      [1, 2, 11, 20, 22],
+      [14, 16, 23, 26],
+      [10, 12, 15, 19, 24],
+      [3, 17, 18, 27],
+      [4, 6, 8, 9, 13],
+      [5, 7, 21, 25]
+    ],
+    "rule": "test=fold[k], validation=fold[(k+1)%6], train=remaining 18 subjects; use both sessions when available",
+    "training_windows": "canonical df_train27 excluding validation sound, training subjects only",
+    "validation_windows": "canonical df_train27 validation sound, validation subjects only",
+    "test_windows": "canonical df_test27, test subjects only",
+    "calibration_budget": "0 labeled target windows; no target gradient updates"
+  },
+  "seeds": [42],
+  "routing": {
+    "p_personal": [0.9],
+    "shared_only": "p_personal=0; all examples use a single trainable common matrix during training and evaluation",
+    "rescaling": "none"
+  },
+  "variants": ["individual", "shared_only", "switch"],
+  "training": {
+    "nepoch": 20,
+    "batch_size": 100,
+    "eval_batch_size": 128,
+    "workers": 0,
+    "early_stopping_patience": 7,
+    "lisa_args": [
+      "--use-spatial-attention", "3D",
+      "--head-pool", "single_conv",
+      "--n-temporal-module-blocks", "2",
+      "--n-channels-unmix", "25",
+      "--n-channels-block", "25",
+      "--weight-decay", "0",
+      "--torch-deterministic"
+    ],
+    "objective": "upstream CLIPLoss with duplicate audio targets deduplicated, AdamW; skip batches with fewer than two distinct audio windows; plus the subject-adversary cross-entropy below",
+    "subject_adversary": {
+      "grl_lambda": [0, 0.1],
+      "ramp_epochs": 2,
+      "features": "per-channel mean and population std of Z1 (B, 25, T) over time -> (B, 50) -> Linear(50, 18)",
+      "classifier": "trained with cross-entropy on the 18 training subject slots; never applied to validation or test subjects; not stored in the checkpoint",
+      "encoder_gradient": "reversed sign and multiplied by grl_lambda through a gradient reversal layer",
+      "optimizer": "classifier weights join the encoder group (lr_fe, weight_decay)",
+      "lambda_choice": "single value fixed before the run; ramp follows Ganin & Lempitsky 2015 and the loss-sensitivity reports for large lambda"
+    },
+    "checkpoint": "maximum macro-subject validation Top-10, then Top-1, then earlier epoch",
+    "test_monitoring": false
+  },
+  "evaluation": {
+    "metrics": ["top1", "top10", "mean_rank"],
+    "rank": "zero-based count of candidates with strictly larger cosine similarity",
+    "aggregation": "windows across available sessions per subject, then equal weight per subject",
+    "diagnostic": "adv_acc per epoch in runs/<task>/metrics.csv; chance is 1/18",
+    "comparisons": [
+      {"label": "primary", "left": "individual_grl0p1", "right": "individual_grl0"},
+      {"label": "secondary", "left": "shared_only_grl0p1", "right": "shared_only_grl0"},
+      {"label": "reference", "left": "individual_grl0", "right": "exp12:individual"},
+      {"label": "reference", "left": "shared_only_grl0", "right": "exp13:shared_only"}
+    ],
+    "uncertainty": "percentile bootstrap over subjects, 20000 resamples, seed 0; paired t-test",
+    "partial_summary": "include only folds where both sides of a comparison are evaluated"
+  }
+}
