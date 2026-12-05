@@ -296,7 +296,7 @@ def test_gradient_reversal_flips_encoder_gradient_only():
     from scripts.exp10_shared_matrix.model import SubjectAdversary
 
     torch.manual_seed(0)
-    head = SubjectAdversary(3, 4)
+    head = SubjectAdversary(3, 4, 10.0)
     z = torch.randn(5, 3, 7)
     targets = torch.tensor([0, 1, 2, 3, 0])
     grads, weight_grads = {}, {}
@@ -306,13 +306,14 @@ def test_gradient_reversal_flips_encoder_gradient_only():
         logits = head(source, strength)
         assert logits.shape == (5, 4)
         torch.nn.functional.cross_entropy(logits, targets).backward()
-        grads[strength], weight_grads[strength] = source.grad.clone(), head.linear.weight.grad.clone()
+        grads[strength], weight_grads[strength] = source.grad.clone(), head.weight.grad.clone()
     assert torch.count_nonzero(grads[0.0]) == 0
     torch.testing.assert_close(grads[1.0], 2 * grads[0.5])
     # Same classifier without the reversal: the encoder gradient is minus strength times it.
     plain_source = z.clone().requires_grad_()
-    stats = torch.cat((plain_source.mean(-1), plain_source.std(-1, unbiased=False)), dim=1)
-    plain = torch.autograd.grad(torch.nn.functional.cross_entropy(head.linear(stats), targets),
+    plain_logits = head.scale * torch.nn.functional.linear(
+        head.features(plain_source), torch.nn.functional.normalize(head.weight, dim=1))
+    plain = torch.autograd.grad(torch.nn.functional.cross_entropy(plain_logits, targets),
                                 plain_source)[0]
     assert torch.count_nonzero(plain) > 0
     torch.testing.assert_close(grads[0.5], -0.5 * plain)
@@ -321,11 +322,102 @@ def test_gradient_reversal_flips_encoder_gradient_only():
     torch.testing.assert_close(weight_grads[0.5], weight_grads[1.0])
 
 
+def test_subject_adversary_ignores_scale_and_bounds_logits():
+    from scripts.exp10_shared_matrix.model import SubjectAdversary
+
+    torch.manual_seed(0)
+    head = SubjectAdversary(3, 4, 10.0)
+    z = torch.randn(6, 3, 9)
+    logits = head(z, 0.5)
+    torch.testing.assert_close(head(100 * z, 0.5), logits)
+    torch.testing.assert_close(head(0.01 * z, 0.5), logits)
+    assert logits.abs().max() <= 10 + 1e-5
+    with torch.no_grad():
+        head.weight.mul_(7)
+    torch.testing.assert_close(head(z, 0.5), logits)
+    with pytest.raises(ValueError, match='scale'):
+        SubjectAdversary(3, 4, 0)
+
+
+def test_adversarial_step_caps_reversed_gradient_per_group():
+    from scripts.exp10_shared_matrix.model import GradientReversal
+
+    torch.manual_seed(0)
+    x, labels = torch.randn(8, 3), torch.arange(8) % 2
+    enc, head = torch.nn.Linear(3, 2, bias=False), torch.nn.Linear(2, 2, bias=False)
+    weight = list(enc.parameters())
+
+    def forwards(strength, scale):
+        features = enc(x)
+        task = torch.nn.functional.mse_loss(features, torch.zeros_like(features))
+        adversary = scale * torch.nn.functional.cross_entropy(head(GradientReversal.apply(features, strength)),
+                                                             labels)
+        return task, adversary
+
+    def reset():
+        enc.zero_grad(set_to_none=True)
+        head.zero_grad(set_to_none=True)
+
+    # Strong adversary: the reversed gradient is capped at the task gradient norm of the group.
+    reset()
+    task, adversary = forwards(1.0, 50.0)
+    raw, capped = exp10.adversarial_step([weight], adversary, task)
+    task_ref, adversary_ref = forwards(1.0, 50.0)
+    g_task = torch.autograd.grad(task_ref, weight, retain_graph=True)[0]
+    g_adv = torch.autograd.grad(adversary_ref, weight)[0]
+    assert g_adv.norm() > 5 * g_task.norm() and raw == pytest.approx(g_adv.norm() / g_task.norm()) \
+        and capped == pytest.approx(1.0)
+    torch.testing.assert_close(enc.weight.grad, g_task + g_adv * (g_task.norm() / g_adv.norm()))
+    # The classifier keeps its normal gradient from the adversary loss alone.
+    torch.testing.assert_close(head.weight.grad, torch.autograd.grad(forwards(1.0, 50.0)[1], head.weight)[0])
+
+    # Weak adversary passes unchanged.
+    reset()
+    task, adversary = forwards(1.0, 1e-4)
+    raw, capped = exp10.adversarial_step([weight], adversary, task)
+    task_ref, adversary_ref = forwards(1.0, 1e-4)
+    g_task = torch.autograd.grad(task_ref, weight, retain_graph=True)[0]
+    g_adv = torch.autograd.grad(adversary_ref, weight)[0]
+    assert raw < 1 and capped == pytest.approx(raw)
+    torch.testing.assert_close(enc.weight.grad, g_task + g_adv)
+
+    # Zero reversal strength reproduces the plain task step.
+    reset()
+    task, adversary = forwards(0.0, 50.0)
+    assert exp10.adversarial_step([weight], adversary, task) == (0.0, 0.0)
+    torch.testing.assert_close(enc.weight.grad, torch.autograd.grad(forwards(0.0, 50.0)[0], weight)[0])
+
+    # Groups are capped independently: the strong one is cut, the weak one passes unchanged.
+    enc2 = torch.nn.Linear(3, 2, bias=False)
+    groups = [weight, list(enc2.parameters())]
+
+    def two_groups(strength):
+        a, b = enc(x), enc2(x)
+        task = torch.nn.functional.mse_loss(a, torch.zeros_like(a)) + torch.nn.functional.mse_loss(b, torch.zeros_like(b))
+        adversary = 50 * torch.nn.functional.cross_entropy(head(GradientReversal.apply(a, strength)), labels) \
+            + 1e-4 * torch.nn.functional.cross_entropy(head(GradientReversal.apply(b, strength)), labels)
+        return task, adversary
+
+    reset()
+    enc2.zero_grad(set_to_none=True)
+    task, adversary = two_groups(1.0)
+    raw, capped = exp10.adversarial_step(groups, adversary, task)
+    task_ref, adversary_ref = two_groups(1.0)
+    g_task = [torch.autograd.grad(task_ref, group, retain_graph=True)[0] for group in groups]
+    g_adv = [torch.autograd.grad(adversary_ref, group, retain_graph=(i == 0))[0] for i, group in enumerate(groups)]
+    assert g_adv[0].norm() > 5 * g_task[0].norm() and g_adv[1].norm() < g_task[1].norm()
+    torch.testing.assert_close(enc.weight.grad, g_task[0] + g_adv[0] * (g_task[0].norm() / g_adv[0].norm()))
+    torch.testing.assert_close(enc2.weight.grad, g_task[1] + g_adv[1])
+    total = g_task[0].norm() + g_task[1].norm()
+    assert raw == pytest.approx(float((g_adv[0].norm() + g_adv[1].norm()) / total))
+    assert capped == pytest.approx(float((g_task[0].norm() + g_adv[1].norm()) / total))
+
+
 def test_subject_adversary_tasks_and_validation(protocol):
     plain = exp10.tasks(protocol)
     assert not any('grl' in name for name in plain)
     assert all('grl_lambda' not in spec for spec in plain.values())
-    protocol['training']['subject_adversary'] = dict(grl_lambda=[0, 0.1], ramp_epochs=2)
+    protocol['training']['subject_adversary'] = dict(grl_lambda=[0, 0.1], ramp_epochs=2, classifier_scale=10)
     adversarial = exp10.tasks(protocol)
     # Configured lambdas replace the plain tasks: grl0 is the matched control.
     expected = {f'{n.rsplit("_f", 1)[0]}_grl{tag}_f{n.rsplit("_f", 1)[1]}'
@@ -333,6 +425,7 @@ def test_subject_adversary_tasks_and_validation(protocol):
     assert set(adversarial) == expected and not set(adversarial) & set(plain)
     spec = adversarial['shared_only_grl0p1_f0_s42']
     assert spec['grl_lambda'] == 0.1 and spec['grl_ramp_epochs'] == 2 and spec['p_personal'] == 0
+    assert spec['adv_scale'] == 10
     assert spec['train_subjects'] == plain['shared_only_f0_s42']['train_subjects']
     assert exp10.grl_strength(dict(grl_lambda=0.6, grl_ramp_epochs=3), 0) == pytest.approx(0.2)
     assert exp10.grl_strength(dict(grl_lambda=0.6, grl_ramp_epochs=3), 2) == pytest.approx(0.6)
@@ -340,7 +433,11 @@ def test_subject_adversary_tasks_and_validation(protocol):
     assert exp10.grl_strength(dict(grl_lambda=0.6, grl_ramp_epochs=0), 0) == pytest.approx(0.6)
     for bad in [dict(grl_lambda=-1), dict(grl_lambda=float('nan')), dict(grl_lambda=[0.1, 0.1]),
                 dict(grl_lambda=[True]), dict(grl_lambda=0.1), dict(grl_lambda=[0.1], ramp_epochs=-1),
-                dict(grl_lambda=[0.1], ramp_epochs=1.5)]:
+                dict(grl_lambda=[0.1], ramp_epochs=1.5), dict(grl_lambda=[0.1], ramp_epochs=2),
+                dict(grl_lambda=[0.1], ramp_epochs=2, classifier_scale=0),
+                dict(grl_lambda=[0.1], ramp_epochs=2, classifier_scale=-1),
+                dict(grl_lambda=[0.1], ramp_epochs=2, classifier_scale=float('nan')),
+                dict(grl_lambda=[0.1], ramp_epochs=2, classifier_scale=True)]:
         protocol['training']['subject_adversary'] = bad
         with pytest.raises(ValueError, match='subject_adversary'):
             exp10.tasks(protocol)
@@ -356,7 +453,7 @@ def test_synthetic_training_with_subject_adversary(tmp_path, protocol):
     protocol['data'].update(subjects=[1, 2, 3, 4], validation_candidates=12, test_candidates=12)
     protocol['split']['folds'] = [[2], [3], [1, 4]]
     protocol['training'].update(nepoch=2, batch_size=8, eval_batch_size=8, workers=0,
-                                subject_adversary=dict(grl_lambda=[0.5], ramp_epochs=2))
+                                subject_adversary=dict(grl_lambda=[0.5], ramp_epochs=2, classifier_scale=10))
     protocol['training']['lisa_args'] += ['--n-channels-attention', '8', '--n-spatial-harmonics', '2',
                                          '--n-channels-unmix', '4', '--n-channels-block', '4',
                                          '--n-temporal-module-blocks', '1']
@@ -368,9 +465,10 @@ def test_synthetic_training_with_subject_adversary(tmp_path, protocol):
     metrics = pd.read_csv(run / 'metrics.csv')
     assert metrics.grl_strength.tolist() == pytest.approx([0.25, 0.5])
     assert metrics.adv_loss.notna().all() and metrics.adv_acc.between(0, 1).all()
+    assert metrics.adv_grad_raw.notna().all() and metrics.adv_grad_capped.between(0, 1).all()
+    assert (metrics.subject_matrix_norm > 0).all()
     checkpoint = torch.load(run / 'best.pt', weights_only=False)
     assert 'spatial_module.subject_layer.A' in checkpoint['model_state_dict']
-    assert not any(key.startswith('linear') for key in checkpoint['model_state_dict'])
     model = build_model(exp10.read_json(run / 'config.json'), spec, run / 'best.pt').eval()
     assert not any('SubjectAdversary' in type(m).__name__ for m in model.modules())
     exp10.evaluate_task('shared_only_grl0p5_f0_s42', spec, protocol, canon, out, 'cpu', 8)
@@ -381,7 +479,7 @@ EXP14 = ROOT / 'experiments/exp14_subject_adversary'
 
 
 def test_exp14_protocol_tasks_follow_exp13_folds():
-    protocol = exp10.read_json(EXP14 / 'protocol.json')
+    protocol = exp10.read_json(EXP14 / 'protocol_v2.json')
     reference = exp10.read_json(ROOT / 'experiments/exp13_shared_only/protocol.json')
     assert protocol['split'] == reference['split'] and protocol['seeds'] == reference['seeds']
     assert {k: v for k, v in protocol['data'].items() if k != 'preprocessing'} == \
@@ -396,12 +494,12 @@ def test_exp14_protocol_tasks_follow_exp13_folds():
         assert spec['variant'] == ('switch' if base.startswith('switch') else base)
         assert spec['p_personal'] == {'individual': 1, 'shared_only': 0, 'switch_p0p9': 0.9}[base]
         assert spec['grl_lambda'] == (0.1 if name.split('_grl')[1].startswith('0p1') else 0)
-        assert spec['grl_ramp_epochs'] == 2
+        assert spec['grl_ramp_epochs'] == 2 and spec['adv_scale'] == protocol['training']['subject_adversary']['classifier_scale']
     assert {s['fold'] for s in all_tasks.values()} == set(range(6))
 
 
 def test_exp14_paired_comparison_on_known_deltas(tmp_path):
-    protocol = exp10.read_json(EXP14 / 'protocol.json')
+    protocol = exp10.read_json(EXP14 / 'protocol_v2.json')
     specs = exp10.tasks(protocol)
     rng, base = np.random.default_rng(0), {}
     roots = {'exp14': tmp_path / 'exp14', 'exp12': tmp_path / 'exp12', 'exp13': tmp_path / 'exp13'}
@@ -431,7 +529,7 @@ def test_exp14_paired_comparison_on_known_deltas(tmp_path):
                 pd.DataFrame(rows).to_csv(target / 'subjects.csv', index=False)
                 exp10.write_json(target / 'done.json', dict(task=specs.get(task, {}), checkpoint_sha256='x'))
     script = EXP14 / 'scripts/paired_comparison.py'
-    result = subprocess.run([sys.executable, str(script), '--protocol', str(EXP14 / 'protocol.json'),
+    result = subprocess.run([sys.executable, str(script), '--protocol', str(EXP14 / 'protocol_v2.json'),
                              '--out', str(roots['exp14']), '--reference', f"exp12={roots['exp12']}",
                              '--reference', f"exp13={roots['exp13']}", '--results', str(tmp_path / 'results')],
                             cwd=tmp_path, capture_output=True, text=True, timeout=120)

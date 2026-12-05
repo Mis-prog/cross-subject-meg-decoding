@@ -36,6 +36,7 @@ env/
 !experiments/exp12_paired_shared_matrix/protocol.json
 !experiments/exp13_shared_only/protocol.json
 !experiments/exp14_subject_adversary/protocol.json
+!experiments/exp14_subject_adversary/protocol_v2.json
 
 # --- Артефакты обучения ---
 outputs/

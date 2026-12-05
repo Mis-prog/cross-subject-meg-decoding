@@ -53,10 +53,13 @@ def tasks(protocol):
         raise ValueError('protocol must include individual, shared_only and switch exactly once')
     adversary = protocol['training'].get('subject_adversary', {})
     lambdas, ramp = adversary.get('grl_lambda', []), adversary.get('ramp_epochs', 0)
+    scale = adversary.get('classifier_scale')
     if (not isinstance(lambdas, list) or len(lambdas) != len(set(lambdas))
             or any(type(l) not in (int, float) or not math.isfinite(l) or l < 0 for l in lambdas)
             or type(ramp) is not int or ramp < 0):
         raise ValueError('subject_adversary needs unique finite grl_lambda >= 0 and integer ramp_epochs >= 0')
+    if lambdas and (type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0):
+        raise ValueError('subject_adversary needs a finite classifier_scale > 0')
     result = {}
     for k, test in enumerate(folds):
         val = folds[(k + 1) % len(folds)]
@@ -73,7 +76,7 @@ def tasks(protocol):
                                     train_subjects=train, val_subjects=sorted(val),
                                     test_subjects=sorted(test))
                         if grl is not None:
-                            spec.update(grl_lambda=grl, grl_ramp_epochs=ramp)
+                            spec.update(grl_lambda=grl, grl_ramp_epochs=ramp, adv_scale=scale)
                         result[name] = spec
     return result
 
@@ -238,6 +241,59 @@ def hyperparameters(protocol, spec, canon, settings, device):
     return hyper
 
 
+def front_groups(model):
+    """Trainable parameters of the interpretable front, one list per submodule of the spatial module."""
+    spatial = model.spatial_module
+    groups = [[p for p in spatial.parameters(recurse=False) if p.requires_grad]]
+    groups += [[p for p in module.parameters() if p.requires_grad] for module in spatial.children()]
+    return [group for group in groups if group]
+
+
+def adversarial_step(groups, adversary_loss, task_loss):
+    """Fill .grad from both losses; per group the reversed adversary gradient is capped.
+
+    The classifier minimises adversary_loss normally. The front-end groups receive
+    its reversed gradient (gradient reversal layer), scaled down whenever that
+    gradient's norm exceeds the norm of the group's task gradient, so the adversary
+    cannot dominate the update direction. With zero reversal strength the result
+    equals the plain task step. Returns the adversary-to-task norm ratios summed
+    over the groups before and after the cap.
+    """
+    import torch
+    adversary_loss.backward(retain_graph=True)
+    saved = [[torch.zeros_like(p) if p.grad is None else p.grad.detach().clone() for p in group]
+             for group in groups]
+    for group in groups:
+        for p in group:
+            p.grad = None
+    task_loss.backward()
+    norms = []
+    for group, reversed_ in zip(groups, saved):
+        task = [torch.zeros_like(p) if p.grad is None else p.grad for p in group]
+        adversary = float(torch.linalg.vector_norm(torch.stack([g.norm() for g in reversed_])))
+        denominator = float(torch.linalg.vector_norm(torch.stack([g.norm() for g in task])))
+        share = 1.0 if adversary == 0 else min(1.0, denominator / adversary)
+        for p, g_reversed, g_task in zip(group, reversed_, task):
+            if p.grad is None and adversary == 0:
+                continue
+            if p.grad is None:
+                p.grad = g_task
+            p.grad.add_(g_reversed, alpha=share)
+        norms.append((adversary, denominator, share))
+    total = sum(task for _, task, _ in norms)
+    if total == 0:
+        return 0.0, 0.0
+    return sum(a for a, _, _ in norms) / total, sum(share * a for a, _, share in norms) / total
+
+
+def subject_matrix_norm(layer, p_personal):
+    """Mean norm of the trained personal matrices, or the norm of the shared matrix."""
+    import torch
+    with torch.no_grad():
+        matrices = layer.A[layer.trained_mask] if p_personal > 0 else layer.shared[None]
+        return float(matrices.flatten(1).norm(dim=1).mean())
+
+
 def train_task(name, spec, protocol, canon, out, device, settings):
     import torch
     import torch.nn.functional as F
@@ -283,16 +339,17 @@ def train_task(name, spec, protocol, canon, out, device, settings):
         fix_seed(spec['seed'], hyper['torch_deterministic'])
         model = build_model(hyper, spec, device=device)
         criterion = CLIPLoss(hyper['clip_temperature']).to(device)
-        adversary, slot_class = None, None
+        adversary, slot_class, front = None, None, None
         trainable = [p for p in model.parameters() if p.requires_grad]
         if 'grl_lambda' in spec:
             slots = len(model.spatial_module.subject_layer.A)
             adversary = SubjectAdversary(model.spatial_module.subject_layer.A.shape[1],
-                                         len(spec['train_subjects'])).to(device)
+                                         len(spec['train_subjects']), spec['adv_scale']).to(device)
             slot_class = torch.full((slots,), -1, dtype=torch.long, device=device)
             slot_class[[s - 1 for s in spec['train_subjects']]] = torch.arange(len(spec['train_subjects']),
                                                                                 device=device)
             trainable += list(adversary.parameters())
+            front = front_groups(model)
         optimizer = torch.optim.AdamW([
             {'params': trainable, 'lr': hyper['lr_fe'], 'weight_decay': hyper['weight_decay']},
             {'params': criterion.parameters(), 'lr': hyper['clip_temperature_lr'], 'weight_decay': 0},
@@ -315,6 +372,7 @@ def train_task(name, spec, protocol, canon, out, device, settings):
             layer.route_counts.zero_()
             strength = grl_strength(spec, epoch) if adversary is not None else 0.0
             total_loss, seen, skipped, adv_loss_sum, adv_correct = 0.0, 0, 0, 0.0, 0
+            adv_raw_sum = adv_capped_sum = 0.0
             for step, (meg, subject, audio, wav_index, _) in enumerate(loader):
                 if wav_index.unique().numel() < 2:
                     skipped += 1
@@ -322,16 +380,20 @@ def train_task(name, spec, protocol, canon, out, device, settings):
                 optimizer.zero_grad(set_to_none=True)
                 z, prediction = model((meg.to(device), subject.to(device)))
                 _, loss = criterion(prediction, audio.to(device).permute(0, 2, 1), wav_index.to(device))
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f'{name}: nonfinite loss at epoch {epoch}')
                 if adversary is not None:
                     targets = slot_class[subject.to(device)]
                     logits = adversary(z, strength)
                     adv_loss = F.cross_entropy(logits, targets)
-                    loss = loss + adv_loss
+                    if not torch.isfinite(adv_loss):
+                        raise FloatingPointError(f'{name}: nonfinite adversary loss at epoch {epoch}')
+                    raw, capped = adversarial_step(front, adv_loss, loss)
                     adv_loss_sum += float(adv_loss.detach()) * len(meg)
                     adv_correct += int((logits.argmax(1) == targets).sum())
-                if not torch.isfinite(loss):
-                    raise FloatingPointError(f'{name}: nonfinite loss at epoch {epoch}')
-                loss.backward()
+                    adv_raw_sum, adv_capped_sum = adv_raw_sum + raw * len(meg), adv_capped_sum + capped * len(meg)
+                else:
+                    loss.backward()
                 optimizer.step()
                 total_loss += float(loss.detach()) * len(meg)
                 seen += len(meg)
@@ -351,12 +413,16 @@ def train_task(name, spec, protocol, canon, out, device, settings):
                          val_top1=score[1], personal_examples=counts[0], shared_examples=counts[1],
                          skipped_batches=skipped)
             if adversary is not None:
-                entry.update(grl_strength=strength, adv_loss=adv_loss_sum / seen, adv_acc=adv_correct / seen)
+                entry.update(grl_strength=strength, adv_loss=adv_loss_sum / seen, adv_acc=adv_correct / seen,
+                             adv_grad_raw=adv_raw_sum / seen, adv_grad_capped=adv_capped_sum / seen,
+                             subject_matrix_norm=subject_matrix_norm(layer, spec['p_personal']))
             history.append(entry)
             pd.DataFrame(history).to_csv(run / 'metrics.csv', index=False)
             print(f'{name} epoch={epoch} loss={total_loss / seen:.5f} '
                   f'val Top-10={score[0]:.4f} Top-1={score[1]:.4f} routes={counts}'
                   + (f' grl={strength:g} adv_loss={adv_loss_sum / seen:.4f} adv_acc={adv_correct / seen:.3f}'
+                     f' adv/clip={adv_capped_sum / seen:.2f} (uncapped {adv_raw_sum / seen:.1f})'
+                     f' |A|={entry["subject_matrix_norm"]:.2f}'
                      if adversary is not None else ''), flush=True)
             if improved:
                 best, stale = score, 0

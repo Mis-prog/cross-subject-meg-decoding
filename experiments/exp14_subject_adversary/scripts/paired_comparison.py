@@ -18,7 +18,7 @@ from scipy import stats
 
 EXPERIMENT_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = EXPERIMENT_DIR.parents[1]
-PROTOCOL = EXPERIMENT_DIR / 'protocol.json'
+PROTOCOL = EXPERIMENT_DIR / 'protocol_v2.json'
 RESULTS = EXPERIMENT_DIR / 'results'
 sys.path.insert(0, str(REPO_ROOT / 'code'))
 

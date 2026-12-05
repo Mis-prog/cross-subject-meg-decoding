@@ -1,9 +1,11 @@
 """Local LISA adapter; upstream files are never written."""
+import math
 from unittest.mock import patch
 from pathlib import Path
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .subject_layer import SharedSubjectLayer
 
@@ -22,20 +24,33 @@ class GradientReversal(torch.autograd.Function):
 
 
 class SubjectAdversary(nn.Module):
-    """Guess the training subject from per-channel time statistics of Z1.
+    """Guess the training subject from the per-channel mean and std of Z1.
 
-    Training only, never checkpointed. The classifier itself learns normally;
-    the flipped gradient reaching the encoder pushes Z1 statistics towards
-    subject-invariance. z: (B, U, T) -> logits: (B, n_subjects).
+    Training only, never checkpointed. Each statistic is L2-normalised per window,
+    so the classifier sees the channel pattern of Z1 and never its scale; the
+    cosine classifier keeps the logits inside [-scale, scale]. The classifier
+    itself learns normally; the flipped gradient reaching the front-end pushes
+    the patterns towards subject-invariance. z: (B, U, T) -> logits: (B, n_subjects).
     """
 
-    def __init__(self, n_channels, n_subjects):
+    def __init__(self, n_channels, n_subjects, scale):
         super().__init__()
-        self.linear = nn.Linear(2 * n_channels, n_subjects)
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError('classifier scale must be finite and positive')
+        self.scale = scale
+        self.weight = nn.Parameter(torch.empty(n_subjects, 2 * n_channels))
+        nn.init.normal_(self.weight)
+        with torch.no_grad():
+            self.weight.copy_(F.normalize(self.weight, dim=1))
+
+    def features(self, z):
+        stats = torch.cat((F.normalize(z.mean(dim=-1), dim=1),
+                           F.normalize(z.std(dim=-1, unbiased=False), dim=1)), dim=1)  # (B, 2U)
+        return stats / math.sqrt(2)
 
     def forward(self, z, strength):
-        stats = torch.cat((z.mean(dim=-1), z.std(dim=-1, unbiased=False)), dim=1)  # (B, 2U)
-        return self.linear(GradientReversal.apply(stats, strength))
+        return self.scale * F.linear(GradientReversal.apply(self.features(z), strength),
+                                     F.normalize(self.weight, dim=1))
 
 
 def build_model(hyper, spec, checkpoint=None, device='cpu'):
